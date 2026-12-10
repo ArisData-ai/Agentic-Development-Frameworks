@@ -1,71 +1,43 @@
 ---
 name: migration-readiness-scoring
-description: This skill defines how profiling metrics and sensitivity findings become versioned readiness scores, risk levels, and readiness bands for each candidate source in Snowflake. Use this skill for any task involving migration readiness scores, source risk ratings, scoring weights, readiness thresholds, source ranking, migration prioritization, or calculating READY, CONDITIONAL, and NOT_READY outcomes.
+description: This skill defines how the Data Assessment Agent turns profiling, consistency, volume, and sensitivity results into dimension scores, a readiness score, a risk level, a readiness band, and explanatory drivers using Lead Validator-calibrated configuration. Use this skill for any task involving readiness bands, scoring weights, thresholds, score versions, or explaining why a source is NOT_READY.
 ---
 
 # Migration Readiness Scoring
 
 ## Overview
 
-This skill converts assessment results into an objective, repeatable view of each source. Readiness reflects data condition, while risk reflects sensitivity. The two measures remain separate so that a high-quality sensitive source still receives appropriate review.
+Scoring is the last stage of `assess_queue`. It is deterministic for the same inputs and score version, and every result carries the drivers that explain it.
 
 ## When to Use
 
-- Calculate readiness scores and risk levels.
-- Change scoring weights or readiness thresholds.
-- Rank or compare candidate sources.
-- Explain why a source received a specific result.
+- Calibrate weights and thresholds for an engagement.
+- Explain a score or band.
+- Compare runs across score versions.
 
 ## Instructions
 
-1. Calculate each dimension on a scale of 0 to 100:
-    - Completeness: 100 minus the average null percentage across required columns.
-    - Consistency: Percentage of checked records that passed consistency rules.
-    - Volume: 100 within the expected range, 50 outside it, and 0 for an empty source.
-2. Apply the default risk rules:
-    - HIGH: Any IDENTIFIER, SENSITIVE, or UNKNOWN finding.
-    - MEDIUM: Any QUASI_IDENTIFIER finding.
-    - LOW: No sensitive finding.
-3. Calculate the score and band. Treat these default weights and thresholds as configurable, and calibrate them with the Lead Validator for each engagement.
+1. Dimensions, 0 to 100:
+    - **Completeness:** 100 minus the average null % over required columns (all columns if none are configured).
+    - **Consistency:** passed ÷ checked across all evaluated rules. Missing when no rule could run.
+    - **Volume:** 100 inside the configured range, 50 outside, 0 when empty. Without a range: 100 if non-empty, with a driver saying so.
+2. Risk: HIGH for any IDENTIFIER, SENSITIVE or UNKNOWN finding; MEDIUM for QUASI_IDENTIFIER; LOW otherwise.
+3. Band, using the latest `DECISIONS.ASSESSMENT_SCORING_CONFIG` row:
 
-        INSERT INTO ASSESSMENT.ASSESSMENT_SCORES (
-            RUN_ID, SOURCE_ID, SOURCE_SYSTEM,
-            COMPLETENESS_SCORE, CONSISTENCY_SCORE, VOLUME_SCORE,
-            READINESS_SCORE, RISK_LEVEL, READINESS_BAND,
-            SCORE_VERSION, SCORED_AT
-        )
-        WITH SCORED AS (
-            SELECT
-                RUN_ID, SOURCE_ID, SOURCE_SYSTEM,
-                COMPLETENESS_SCORE, CONSISTENCY_SCORE, VOLUME_SCORE, RISK_LEVEL,
-                ROUND(
-                    0.45 * COMPLETENESS_SCORE
-                    + 0.45 * CONSISTENCY_SCORE
-                    + 0.10 * VOLUME_SCORE, 1
-                ) AS READINESS_SCORE
-            FROM ASSESSMENT.DIMENSION_SCORES
-            WHERE RUN_ID = :RUN_ID
-        )
-        SELECT
-            RUN_ID, SOURCE_ID, SOURCE_SYSTEM,
-            COMPLETENESS_SCORE, CONSISTENCY_SCORE, VOLUME_SCORE,
-            READINESS_SCORE, RISK_LEVEL,
-            CASE
-                WHEN READINESS_SCORE < 60 THEN 'NOT_READY'
-                WHEN READINESS_SCORE < 85 OR RISK_LEVEL = 'HIGH' THEN 'CONDITIONAL'
-                ELSE 'READY'
-            END AS READINESS_BAND,
-            'v1' AS SCORE_VERSION,
-            CURRENT_TIMESTAMP() AS SCORED_AT
-        FROM SCORED;
+        READINESS = W_COMPLETENESS * COMPLETENESS + W_CONSISTENCY * CONSISTENCY + W_VOLUME * VOLUME
+        NOT_READY   if any stage failed, any dimension missing, or READINESS < NOT_READY_BELOW
+        CONDITIONAL if READINESS < READY_AT_OR_ABOVE or RISK = HIGH
+        READY       otherwise
 
-4. Assign NOT_READY when any required dimension is missing, and record the reason.
-5. Add the main drivers behind each score, such as high null rates, failed key checks, or sensitive columns.
+4. Drivers record high null rates, failed checks with counts and origin, sensitive column counts, empty sources, and every default the score relied on.
+5. Calibrate with a new version so scores stay comparable:
+
+        CALL <AGENT_DB>.ASSESSMENT.SP_SET_SCORING_CONFIG('v2', 0.40, 0.50, 0.10, 65, 85);
+
+    Then MODIFY the handoff asking for a full rerun, and the agent uses scope `ALL`.
 
 ## Coding Conventions
 
-- Store weights, thresholds, and SCORE_VERSION in configuration rather than scattered logic.
-- Increase SCORE_VERSION whenever the scoring method changes.
-- Preserve dimension scores so that every result can be explained.
-- Keep calculations deterministic for the same inputs and version.
-- Do not compare scores across versions without noting the change.
+- Keep weights, thresholds and `SCORE_VERSION` in configuration, never in code paths.
+- Preserve dimension scores in `DIMENSION_SCORES` so every result can be explained.
+- Note version changes when comparing runs.

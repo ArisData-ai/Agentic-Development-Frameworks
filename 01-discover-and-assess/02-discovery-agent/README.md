@@ -1,80 +1,64 @@
 # Discovery Agent
 
-**Segment 1: Discover & Assess**
+**Segment 1: Discover & Assess · Cortex Agent `<AGENT_DB>.<AGENT_SCHEMA>.DISCOVERY_AGENT`**
 
-The Discovery Agent continuously maps the legacy systems, sources, and dependencies that a data initiative must account for. It replaces manual system inventories at the start of migration and modernization programs with a verified, reviewable view of the source estate.
+The Discovery Agent maps the client's systems, assets and dependencies, and checks them against the approved requirements. It runs a full sweep on its own and stops at the Lead Validator, who confirms scope before Data Assessment starts.
 
-## What It Does
+## How It Works
 
-| Phase | Responsibility |
+| Phase | What the agent does | Tools |
+| --- | --- | --- |
+| Sense | Starts or resumes a sweep; snapshots each source's metadata | `start_sweep`, `extract_source_metadata` |
+| Act | Detects changes, catalogs assets, maps lineage, checks requirement coverage, traces blast radius | `catalog_assets`, `map_dependencies`, `search_catalog`, `add_finding`, `trace_impact` |
+| Hand off | Generates every decision the Lead Validator must make, with recommendations and priority | `build_review_package`, `submit_handoff` |
+
+## Source Types
+
+| Connection method | How metadata arrives |
 | --- | --- |
-| **Sense** | Detects new or changed systems, schemas, jobs, and interfaces across the source estate. |
-| **Act** | Catalogs assets, traces upstream and downstream dependencies, and flags undocumented or orphaned components. |
-| **Hand Off** | Presents the inventory and dependency map to the Lead Validator, who confirms scope and resolves ambiguous or disputed findings. |
+| `SNOWFLAKE_NATIVE` | Read live from `<DB>.INFORMATION_SCHEMA`; lineage from `ACCOUNT_USAGE.OBJECT_DEPENDENCIES` and `ACCESS_HISTORY` |
+| `OPENFLOW_LANDED` | An Openflow flow writes to `DISCOVERY.METADATA_LANDING` and `DEPENDENCY_LANDING` |
+| `MANUAL_EXPORT` | An approved export is loaded into the same landing tables |
 
-## Skill Files
+## Findings
 
-| Skill | Purpose |
+| Type | Recommendation examples |
 | --- | --- |
-| `SKILL` | Coordinates sweeps, phase execution, state tracking, and exception handling. |
-| `discovery-source-metadata-extraction` | Connects to source systems, captures metadata snapshots, and detects changes. |
-| `discovery-asset-cataloging` | Standardizes assets and stores governed catalog records. |
-| `discovery-dependency-mapping` | Traces dependencies and flags undocumented or orphaned components. |
-| `discovery-validation-handoff` | Packages findings, records Lead Validator decisions, and releases confirmed scope. |
-
-Start with `SKILL.md`, which references the other skills.
+| `SCOPE` (one per asset) | IN_SCOPE, LIKELY_OUT_OF_SCOPE (backup/temp names), INVESTIGATE (no deps, no usage) |
+| `REMOVAL` | RETIRE (confirm the asset is really gone) |
+| `ORPHAN_CANDIDATE` | INVESTIGATE |
+| `UNDOCUMENTED`, `UNRESOLVED_DEPENDENCY`, `PARTIAL_COVERAGE` | ACKNOWLEDGE, REGISTER_SOURCE, OBTAIN_ACCESS |
+| `CIRCULAR_DEPENDENCY` | INVESTIGATE |
+| `REQUIREMENT_COVERAGE_GAP` (agent reasoning) | REGISTER_SOURCE |
 
 ## Folder Structure
 
-    discovery-agent/
+    02-discovery-agent/
     ├── README.md
     ├── SKILL.md
-    ├── references/
-       └── discovery-source-metadata-extraction.md
-       └── discovery-asset-cataloging.md
-       └── discovery-validation-handoff.md
-       └── discovery-dependency-mapping.md
+    └── references/
+        ├── discovery-agent-specification.md
+        ├── discovery-asset-cataloging.md
+        ├── discovery-data-model.md
+        ├── discovery-dependency-mapping.md
+        ├── discovery-review-screen.md
+        ├── discovery-source-metadata-extraction.md
+        └── discovery-validation-handoff.md
 
+## Prerequisites
 
-## Workflow
-
-1. Register the in-scope source systems.
-2. Start a discovery sweep.
-3. Extract metadata and compare it with the latest complete sweep.
-4. Add new and changed assets to the catalog.
-5. Trace dependencies and flag risks.
-6. Send the review package to the Lead Validator.
-7. Record each decision and rationale.
-8. Release confirmed scope to the Data Assessment Agent.
-
-## Snowflake Platform Components
-
-| Component | Role |
-| --- | --- |
-| **Openflow** | Connects to source systems to pull metadata for cataloging. |
-| **Cortex Agents** | Plan and run recurring discovery sweeps. |
-| **Snowflake Horizon** | Stores catalog and lineage metadata with governance. |
+- Platform orchestration deployed; Requirements stage approved or skipped.
+- Sources registered with owner-approved access; `FW_AGENT_SERVICE` granted read on Snowflake source databases.
+- For lineage and usage evidence: `SNOWFLAKE.OBJECT_VIEWER` and `GOVERNANCE_VIEWER` (Enterprise edition for `ACCESS_HISTORY`).
+- For non-Snowflake sources: an Openflow flow or export that fills the landing tables.
 
 ## Outputs
 
-- Asset inventory
-- Upstream and downstream dependency map
-- Change summary for each sweep
-- List of undocumented, orphaned, and unresolved components
-- Lead Validator review package
-- Decision log
-- Confirmed scope for the Data Assessment Agent
+- Versioned metadata snapshots and per-sweep change sets
+- Governed catalog with documentation, verification and evidence
+- Dependency graph with evidence type and confidence, plus unresolved references
+- Review package and Lead Validator decisions; `V_CONFIRMED_SCOPE` for Data Assessment
 
-## Human Oversight
+## Human Accountability
 
-The agent identifies findings and provides supporting evidence, but it does not make the final scope decision. The Lead Validator confirms scope and resolves ambiguous or disputed findings. Only confirmed assets move to the Data Assessment Agent.
-
-## Who Benefits
-
-- **Migration leads:** Start with a verified view of what exists and what depends on it.
-- **Enterprise architects:** Spot hidden coupling before it becomes a delivery risk.
-- **IT operations:** Retire redundant systems with evidence.
-
-## Ideal Customer Profile
-
-Organizations with aging, poorly documented data estates planning a cloud migration, where no one has a complete picture of systems and dependencies.
+The agent recommends scope, retirements and orphan status. It cannot confirm any of them. Only the Lead Validator's decisions release assets downstream.

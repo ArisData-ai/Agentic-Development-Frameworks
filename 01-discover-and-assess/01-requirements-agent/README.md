@@ -1,80 +1,61 @@
 # Requirements Agent
 
-**Segment 1: Discover & Assess**
+**Segment 1: Discover & Assess · Cortex Agent `<AGENT_DB>.<AGENT_SCHEMA>.REQUIREMENTS_AGENT`**
 
-The Requirements Agent turns scattered business inputs into a structured, prioritized requirements baseline before project work begins. It reduces the workshops and manual note consolidation that typically open a data program, while the Lead Validator retains final authority over every requirement.
+The Requirements Agent turns scattered business inputs into a cited, prioritized, conflict-flagged requirements baseline. It runs end to end on its own, then stops at the Lead Validator, who approves, edits or rejects every requirement before anything moves to Discovery.
 
 ## How It Works
 
-| Phase | Agent responsibility |
-| --- | --- |
-| Sense | Detects new stakeholder notes, tickets, meeting transcripts, and policy documents. |
-| Act | Extracts functional and data requirements, flags conflicts and gaps, and ranks requirements against stated business objectives. |
-| Hand off | Submits the draft baseline to the Lead Validator, who approves, edits, or rejects each requirement before it moves downstream. |
+| Phase | What the agent does | Tools |
+| --- | --- | --- |
+| Sense | Detects new files and tickets, parses and chunks them | `process_intake` |
+| Act | Extracts requirements with citations; flags contradictions, duplicates, untestable items, missing criteria and objective gaps; checks each objective for coverage; ranks | `extract_requirements`, `detect_findings`, `search_intake`, `add_finding`, `revise_requirement`, `prioritize_requirements` |
+| Hand off | Summarises and submits the draft baseline with clarification questions for the client | `get_requirements_summary`, `submit_handoff` |
 
-## Skills
+## Tools
 
-| Skill | Coverage |
+| Tool | Procedure |
 | --- | --- |
-| `SKILL` | Primary skill covering the end-to-end workflow, shared objects, and Cortex Agent setup. |
-| `requirements-intake-indexing` | Intake detection, parsing, chunking, and Cortex Search indexing. |
-| `requirements-extraction-prioritization` | Requirement extraction, conflict and gap detection, and prioritization. |
-| `requirements-validation-handoff` | Lead Validator review, decision logging, baseline versioning, and downstream release. |
-| `requirements-governance-lineage` | Access control, sensitive data protection, traceability, and audit evidence. |
+| `get_project_context` | `CONTROL.TOOL_GET_PROJECT_CONTEXT` |
+| `process_intake` | `REQUIREMENTS.TOOL_PROCESS_INTAKE` |
+| `search_intake` | `REQUIREMENTS.TOOL_SEARCH_INTAKE` (Cortex Search, always filtered to the project) |
+| `extract_requirements` | `REQUIREMENTS.TOOL_EXTRACT_REQUIREMENTS` |
+| `detect_findings` | `REQUIREMENTS.TOOL_DETECT_FINDINGS` |
+| `add_finding` | `REQUIREMENTS.TOOL_ADD_FINDING` |
+| `revise_requirement` | `REQUIREMENTS.TOOL_REVISE_REQUIREMENT` |
+| `prioritize_requirements` | `REQUIREMENTS.TOOL_PRIORITIZE_REQUIREMENTS` |
+| `get_requirements_summary` | `REQUIREMENTS.TOOL_GET_REQUIREMENTS_SUMMARY` |
+| `log_step`, `submit_handoff` | `CONTROL.TOOL_LOG_STEP`, `CONTROL.TOOL_SUBMIT_HANDOFF` |
 
 ## Folder Structure
 
-    requirements-agent/
+    01-requirements-agent/
     ├── README.md
     ├── SKILL.md
-    ├── references/
-       └── requirements-intake-indexing.md
-       └── requirements-extraction-prioritization.md
-       └── requirements-validation-handoff.md
-       └── requirements-governance-lineage.md
-
-## Snowflake Components
-
-- **Cortex Agents:** Orchestrate intake monitoring, extraction, and prioritization.
-- **Cortex Search:** Indexes transcripts, tickets, and policy documents for traceable requirements.
-- **Snowflake Horizon:** Keeps source documents governed and requirement lineage auditable.
-- **Streams & Tasks:** Automate processing when new intake material arrives.
+    └── references/
+        ├── requirements-agent-specification.md
+        ├── requirements-data-model.md
+        ├── requirements-extraction-prioritization.md
+        ├── requirements-governance-lineage.md
+        ├── requirements-intake-indexing.md
+        ├── requirements-review-screen.md
+        └── requirements-validation-handoff.md
 
 ## Prerequisites
 
-- A Snowflake account with access to the required Cortex features.
-- A warehouse for intake processing and search indexing.
-- Roles for the agent service, Lead Validator, readers, and auditors.
-- Defined business objectives for each program.
-- Approved access to the source documents and tickets.
-
-## Getting Started
-
-1. Start with `SKILL` to create the shared objects and agent.
-2. Configure intake and search with `requirements-intake-indexing`.
-3. Generate the draft baseline with `requirements-extraction-prioritization`.
-4. Set up human review with `requirements-validation-handoff`.
-5. Apply controls and traceability with `requirements-governance-lineage`.
+- The platform is deployed (`00-platform/orchestration`).
+- `AI_COMPLETE`, `AI_PARSE_DOCUMENT` and Cortex Search are available, and `LLM_MODEL` is set.
+- Business objectives exist for the project (`SP_ADD_OBJECTIVE`).
+- Intake is uploaded under the project's stage folder or loaded as tickets.
 
 ## Outputs
 
-- Structured functional and data requirements
-- Conflict and gap findings
-- Priority rankings traced to business objectives
-- Source citations for each requirement
-- Recorded Lead Validator decisions
-- A versioned, approved requirements baseline
+- Versioned functional and data requirements, each with source citations
+- Findings with severity and clarification questions for the next client session
+- Priority ranks with a stored rationale
+- Lead Validator decisions and a numbered, signed-off baseline
+- `V_APPROVED_REQUIREMENTS` for Discovery and later segments
 
 ## Human Accountability
 
-The agent prepares and recommends, but it does not approve requirements. Only requirements approved by the Lead Validator can move downstream to Architect & Design.
-
-## Who Benefits
-
-- **Business analysts:** Spend time on stakeholder conversations, not document reconciliation.
-- **Program sponsors:** See objectives traced to requirements from day one.
-- **Lead Validators:** Review a clean, conflict-flagged draft instead of raw inputs.
-
-## Ideal Customer Profile
-
-Enterprises launching data modernization programs with many stakeholders, where unclear or shifting requirements cause rework and budget overruns.
+The agent prepares and recommends. Only the Lead Validator approves, and contradictions and untestable statements block approval until a human resolves them. The agent's role cannot write to the decision tables.

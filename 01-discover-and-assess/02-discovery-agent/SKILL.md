@@ -1,76 +1,72 @@
 ---
 name: discovery-agent-orchestration
-description: This skill defines the end-to-end orchestration of a Discovery Agent that takes source system scopes and sweep schedules as inputs and produces a governed inventory, dependency map, and validation package through Cortex Agents, Openflow, and Snowflake Horizon. Use this skill for any task involving building, configuring, scheduling, running, or troubleshooting a Discovery Agent, including recurring discovery sweeps, legacy estate mapping, migration scoping, sweep state tracking, exception handling, and coordination across Teradata, Oracle, SQL Server, SAP, Informatica, SSIS, Airflow, and Control-M environments.
+description: This skill defines the Discovery Agent, a Cortex Agent that autonomously sweeps registered source systems into a governed inventory, dependency map, and scope review package through custom tools over INFORMATION_SCHEMA, Openflow-landed metadata, and Snowflake Horizon lineage. Use this skill for any task involving deploying, running, chaining, resuming, or troubleshooting the Discovery Agent, source registration, sweep coverage, requirement coverage checks, or Lead Validator scope decisions.
 ---
 
 # Discovery Agent Orchestration
 
 ## Overview
 
-The Discovery Agent continuously maps the legacy systems, sources, and dependencies that a data initiative must account for. It replaces manual system inventories at the start of migration and modernization programs.
+The Discovery Agent is the second agent in Segment 1. It is created as `<AGENT_DB>.<AGENT_SCHEMA>.DISCOVERY_AGENT` and runs after the requirements baseline is approved, or after the stage before it is skipped.
 
-This skill defines the control flow across the agent's Sense, Act, and Hand Off phases. The agent recommends findings, but the Lead Validator owns the final scope decision.
+It closes the evidence gap about what the client actually has. It sweeps every registered source, catalogs assets, maps dependencies, checks that the data each approved requirement needs was found, and packages every decision the Lead Validator must make. All of this stays within Snowflake. Snowflake sources are read through `INFORMATION_SCHEMA` and `ACCOUNT_USAGE`. Other platforms are read from metadata that Openflow or an approved export lands in `DISCOVERY.METADATA_LANDING` and `DISCOVERY.DEPENDENCY_LANDING`.
 
 ## When to Use
 
-- Build or configure a Discovery Agent.
-- Schedule recurring discovery sweeps.
-- Add source systems to an existing discovery program.
-- Coordinate extraction, cataloging, dependency mapping, and validation.
-- Troubleshoot failed or partial sweeps.
+- Deploy or redeploy the Discovery Agent.
+- Register sources or approve metadata access for a project.
+- Run, resume or revise a sweep.
+- Review and confirm scope as the Lead Validator.
 
 ## Instructions
 
-1. Register each in-scope source with its owner, technology, environment, connection method, and sweep frequency.
-2. Create a unique sweep record before any extraction begins.
-3. Run the phases in this order:
-    - Extract metadata and detect changes.
-    - Catalog new and changed assets.
-    - Trace dependencies and flag undocumented or orphaned components.
-    - Build the Lead Validator package.
-4. Record the status of each source and phase so a failed sweep can resume without repeating completed work.
-5. Isolate failures to the affected source, continue with the remaining sources, and mark the sweep as partial.
-6. Never report a source as complete if extraction was partial or permissions were missing.
-7. Release findings to the Data Assessment Agent only after the Lead Validator confirms scope.
+1. Build with Cortex Code after the platform orchestration exists, in this order:
+    - objects from `references/discovery-data-model.md`;
+    - tool procedures from `references/discovery-agent-specification.md`, with behaviour from the extraction, cataloging, dependency and handoff references;
+    - human-side procedures and the gate `SP_GATE_DISCOVERY` from `references/discovery-validation-handoff.md`;
+    - the CREATE AGENT statement from `references/discovery-agent-specification.md`.
 
-Use a control table to track sweep state:
+2. Register sources through the app. Only sources with `ACCESS_APPROVED = TRUE` are extracted:
 
-    CREATE TABLE IF NOT EXISTS DISCOVERY_DB.CONTROL.DISCOVERY_SWEEP (
-        SWEEP_ID            STRING NOT NULL,
-        SOURCE_SYSTEM_ID    STRING NOT NULL,
-        SWEEP_PHASE         STRING NOT NULL,
-        SWEEP_STATUS        STRING NOT NULL,
-        STARTED_AT          TIMESTAMP_NTZ,
-        COMPLETED_AT        TIMESTAMP_NTZ,
-        ERROR_DETAIL        STRING,
-        CONSTRAINT PK_DISCOVERY_SWEEP
-            PRIMARY KEY (SWEEP_ID, SOURCE_SYSTEM_ID, SWEEP_PHASE)
-    );
+        CALL <AGENT_DB>.DISCOVERY.SP_REGISTER_SOURCE('<PROJECT_ID>', 'CRM', 'SNOWFLAKE',
+             'SNOWFLAKE_NATIVE', 'CRM_DB', '%', 'Sales Ops', 'Platform Team', TRUE, 'PROD');
+        CALL <AGENT_DB>.DISCOVERY.SP_REGISTER_SOURCE('<PROJECT_ID>', 'Billing', 'ORACLE',
+             'OPENFLOW_LANDED', NULL, NULL, 'Finance', 'DBA Team', TRUE, 'PROD');
 
-Use these status values: `PENDING`, `RUNNING`, `COMPLETED`, `PARTIAL`, `FAILED`, and `SKIPPED`.
+    Grant `FW_AGENT_SERVICE` read access to each Snowflake source database (see the orchestration environment setup reference).
 
-Schedule the sweep through a Snowflake Task:
+3. The agent runs this sequence:
 
-    CREATE OR REPLACE TASK DISCOVERY_DB.CONTROL.TSK_DISCOVERY_SWEEP
-        WAREHOUSE = DISCOVERY_WH
-        SCHEDULE = 'USING CRON 0 2 * * 1 UTC'
-    AS
-        CALL DISCOVERY_DB.CONTROL.SP_RUN_DISCOVERY_SWEEP();
+        get_project_context -> start_sweep -> extract_source_metadata (per source)
+        -> catalog_assets -> map_dependencies
+        -> search_catalog + add_finding (requirement coverage) -> trace_impact (key assets)
+        -> build_review_package -> submit_handoff
 
-    ALTER TASK DISCOVERY_DB.CONTROL.TSK_DISCOVERY_SWEEP RESUME;
+    A sweep that stops midway resumes on the next run without repeating completed phases.
+
+4. The Lead Validator decides findings one by one or in bulk:
+
+        CALL <AGENT_DB>.DISCOVERY.SP_DECIDE_DISCOVERY_BULK('<SWEEP_ID>', 'SCOPE', 'IN_SCOPE', 'CONFIRMED', 'Agreed with client');
+        CALL <AGENT_DB>.DISCOVERY.SP_DECIDE_DISCOVERY_FINDING('<FINDING_ID>', 'REJECTED', 'Backup table');
+
+5. Approving the handoff runs `SP_GATE_DISCOVERY`. Every finding in the sweep must be CONFIRMED or REJECTED, and at least one asset must be in scope. DISPUTED or NEEDS_MORE_EVIDENCE means MODIFY, and the agent gathers more evidence.
+6. The Data Assessment Agent reads only `DISCOVERY.V_CONFIRMED_SCOPE`.
 
 ## Coding Conventions
 
-- Use uppercase Snowflake identifiers with clear `RAW`, `CONTROL`, `CATALOG`, `LINEAGE`, and `VALIDATION` schema boundaries.
-- Make every sweep step idempotent and keyed by `SWEEP_ID`.
-- Parameterize source, environment, warehouse, and schedule values.
-- Store secrets in Snowflake secrets, never in code or prompts.
-- Grant the agent role read-only metadata access and only the required write access in `DISCOVERY_DB`.
-- Log every failure with the source, phase, timestamp, and error detail.
+- Capture metadata only, never business records.
+- Use deterministic asset IDs: `AST-` plus MD5 of source, type and qualified name.
+- Keep snapshots append-only; exclude volatile values (row counts, bytes, last altered) from the change hash.
+- Mark inaccessible assets UNVERIFIED, never REMOVED.
+- Never infer owners; take them from the registry or a person.
+- Fully qualify objects and parameterize source values.
 
 ## References
 
-- `references/discovery-source-metadata-extraction.md`: Connects to source systems, captures metadata snapshots, and detects changes.
-- `references/discovery-asset-cataloging.md`: Standardizes assets and stores governed catalog records.
-- `references/discovery-dependency-mapping.md`: Traces dependencies and flags undocumented or orphaned components.
-- `references/discovery-validation-handoff.md`: Packages findings, supports Lead Validator review, and releases confirmed scope.
+- `references/discovery-review-screen.md`: Review app screen `scope_review`: setup, review and settings pages.
+- `references/discovery-data-model.md`: Tables, views, ID and phase rules.
+- `references/discovery-agent-specification.md`: CREATE AGENT contract, instructions, tools, procedure signatures.
+- `references/discovery-source-metadata-extraction.md`: Registration, access, snapshots, change detection.
+- `references/discovery-asset-cataloging.md`: Catalog upsert, documentation status, removal and verification.
+- `references/discovery-dependency-mapping.md`: Lineage evidence, exceptions, impact tracing, cycles, orphans.
+- `references/discovery-validation-handoff.md`: Review package, decisions, gate, confirmed scope.

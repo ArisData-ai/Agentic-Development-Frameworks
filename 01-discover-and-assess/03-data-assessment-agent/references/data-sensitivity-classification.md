@@ -1,54 +1,31 @@
 ---
 name: data-sensitivity-classification
-description: This skill defines how Snowflake Horizon classifies candidate source columns, applies system classification tags, and records sensitivity findings that feed risk scoring and early compliance review. Use this skill for any task involving sensitive data discovery, PII detection, PHI or financial field review, SYSTEM$CLASSIFY, semantic and privacy category tags, tag verification, or flagging sensitive fields in migration sources.
+description: This skill defines how the Data Assessment Agent classifies source columns with SYSTEM$CLASSIFY inside assess_queue, applies system tags when privileges allow, flags low-confidence and suspiciously named columns for manual review, and records sensitivity findings for risk scoring and the Governance Agent. Use this skill for any task involving PII detection, privacy categories, classification failures, or sensitive field lists.
 ---
 
 # Data Sensitivity Classification
 
 ## Overview
 
-This skill identifies sensitive fields early so compliance teams can review them before data reaches the pipeline. It classifies and tags source columns, then records the findings used for risk scoring. Masking and access policies remain the responsibility of the Governance Agent.
+Classification is the second stage of `assess_queue`. It finds sensitive fields early so compliance can review them before data reaches a pipeline. Masking and access policies stay with the Governance Agent in Segment 2.
 
 ## When to Use
 
-- Classify candidate tables during an assessment run.
-- Review or verify system classification tags.
-- Add sensitivity findings to a readiness assessment.
-- Prepare sensitive field lists for compliance teams.
+- Explain a source's risk level.
+- Review fields flagged for manual review.
+- Hand reviewed sensitive fields to governance.
 
 ## Instructions
 
-1. Confirm that the account supports sensitive data classification and that the assessment role has the required privileges, including the SNOWFLAKE.CLASSIFICATION_ADMIN database role.
-2. Classify the object and apply system tags.
-
-        CALL SYSTEM$CLASSIFY(
-            'SRC_DB.SALES.CUSTOMERS',
-            {'auto_tag': true, 'sample_count': 10000}
-        );
-
-3. Retrieve the classification result.
-
-        SELECT SYSTEM$GET_CLASSIFICATION_RESULT('SRC_DB.SALES.CUSTOMERS');
-
-4. Verify the tags applied to the object.
-
-        SELECT COLUMN_NAME, TAG_NAME, TAG_VALUE
-        FROM TABLE(
-            SRC_DB.INFORMATION_SCHEMA.TAG_REFERENCES_ALL_COLUMNS(
-                'SRC_DB.SALES.CUSTOMERS', 'TABLE'
-            )
-        )
-        WHERE TAG_NAME IN ('SEMANTIC_CATEGORY', 'PRIVACY_CATEGORY');
-
-5. Store each finding in ASSESSMENT.SENSITIVITY_FINDINGS with RUN_ID, SOURCE_ID, COLUMN_NAME, SEMANTIC_CATEGORY, PRIVACY_CATEGORY, and CONFIDENCE.
-6. Flag low-confidence results and any columns with descriptive names but no classification for manual review.
-7. Record classification failures as UNKNOWN; never treat a failed classification as non-sensitive.
-8. Send sensitive fields to the Lead Validator and to the Governance Agent as design input after validator review.
+1. The tool calls `SYSTEM$CLASSIFY('<fqn>', {'auto_tag': true, 'sample_count': N})`. If tagging is not permitted it retries without `auto_tag`. Sample size and auto-tagging come from `CONTROL.FRAMEWORK_CONFIG`.
+2. Each recommended column is stored in `SENSITIVITY_FINDINGS` with semantic category, privacy category and confidence. LOW confidence sets `NEEDS_MANUAL_REVIEW`.
+3. Columns whose names suggest personal or financial data but received no classification are stored as `UNKNOWN` with manual review. Examples: EMAIL, PHONE, DOB, ADDRESS, SALARY, ACCOUNT, PASSPORT, GENDER, DIAGNOSIS, NAME.
+4. If classification fails entirely, one `*` row is stored as `UNKNOWN`, the CLASSIFY stage is FAILED, and the source cannot be READY.
+5. After the Lead Validator accepts or downgrades a source, its fields appear in `ASSESSMENT.V_REVIEWED_SENSITIVE_FIELDS` as design input for governance.
 
 ## Coding Conventions
 
-- Store column names and categories only; never store sample values.
-- Keep classification results linked to RUN_ID for auditability.
-- Use parameterized object names and validate them against the assessment queue.
-- Keep the classification stage separate from policy creation.
-- Treat ambiguous results as sensitive until a reviewer confirms otherwise.
+- Store column names and categories only, never sample values.
+- Treat UNKNOWN and ambiguous results as sensitive until a reviewer confirms otherwise.
+- Keep classification separate from policy creation.
+- Grant `SNOWFLAKE.CLASSIFICATION_ADMIN` to the agent role; `APPLY TAG` is optional.

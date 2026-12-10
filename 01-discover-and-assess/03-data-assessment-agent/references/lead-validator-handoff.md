@@ -1,87 +1,43 @@
 ---
 name: lead-validator-handoff
-description: This skill defines how scored assessment findings reach the Lead Validator, how accept, downgrade, and remediation decisions are recorded, and how Cortex Analyst surfaces readiness scores and trends across sources. Use this skill for any task involving assessment review packages, human approval workflows, validator decisions, remediation requests, source sign-off, readiness dashboards, semantic views, or natural language questions about readiness and risk.
+description: This skill defines how the Data Assessment Agent records its per-source recommendations, submits the assessment handoff, and how the Lead Validator decides sources, passes the approval gate, and releases accepted sources and reviewed sensitive fields to Segment 2, with Cortex Analyst answering readiness questions. Use this skill for any task involving assessment review packages, validator decisions, remediation loops, downstream views, or the readiness semantic view.
 ---
 
 # Lead Validator Handoff
 
 ## Overview
 
-This skill keeps human accountability at the end of each assessment. The agent recommends, and the Lead Validator decides. Each decision is recorded with its rationale, and approved results become available for downstream design work and Cortex Analyst reporting.
+This skill covers the Hand-off phase. The agent's recommendation and the human decision are stored separately and labelled as such.
 
 ## When to Use
 
-- Build or update the Lead Validator review queue.
-- Record accept, downgrade, or remediation decisions.
-- Control which sources can move into design.
-- Expose readiness scores and trends through Cortex Analyst.
+- Build the assessment review screen.
+- Decide sources and approve the stage.
+- Send sources back for remediation and reassess them.
+- Ask readiness questions in plain language.
 
 ## Instructions
 
-1. Include these items in each review package:
-    - Source identity, owner, RUN_ID, and SCORE_VERSION.
-    - Dimension scores, readiness score, band, and risk level.
-    - Main score drivers and failed or not evaluated checks.
-    - Sensitive fields, with their categories and confidence levels.
-    - A recommended action, labeled as an agent recommendation.
-2. Record every decision in an append-only table.
+1. After `get_assessment_results`, the agent saves one recommendation per source:
 
-        CREATE TABLE IF NOT EXISTS ASSESSMENT.VALIDATOR_DECISIONS (
-            RUN_ID      STRING NOT NULL,
-            SOURCE_ID   STRING NOT NULL,
-            DECISION    STRING NOT NULL,
-            FINAL_BAND  STRING NOT NULL,
-            RATIONALE   STRING NOT NULL,
-            DECIDED_BY  STRING NOT NULL,
-            DECIDED_AT  TIMESTAMP_NTZ DEFAULT CURRENT_TIMESTAMP()
-        );
+        [{"source_id": "AST-...", "recommended_action": "DOWNGRADE",
+          "rationale": "92 readiness but EMAIL and FULL_NAME are identifiers; mask in design"}]
 
-3. Apply the decision to the source:
-    - ACCEPT: Make the source available to Segment 2 design work.
-    - DOWNGRADE: Record the lower final band and any conditions for downstream use.
-    - RETURN_FOR_REMEDIATION: Hold the source, record the required fixes, and requeue it under a new RUN_ID after remediation.
-4. Expose only reviewed sources to downstream consumers.
+2. Reviewers use `ASSESSMENT.V_REVIEW_PACKAGE`. It shows identity and owner, score version, dimension scores, band, risk, drivers, checks not evaluated, sensitive fields, the agent recommendation, and any decision already made.
+3. The handoff payload contains `run_id`, `score_version`, `by_band_and_risk`, `sources`, `sensitive_field_summary`, `not_evaluated`, `reviewer_comments_addressed` and `recommended_next_step`.
+4. Decide each source (append-only, rationale required; conditions required for remediation):
 
-        CREATE OR REPLACE VIEW ASSESSMENT.APPROVED_SOURCES AS
-        SELECT
-            s.SOURCE_ID, s.SOURCE_SYSTEM, s.READINESS_SCORE, s.RISK_LEVEL,
-            d.DECISION, d.FINAL_BAND, d.RATIONALE, d.DECIDED_BY, d.DECIDED_AT
-        FROM ASSESSMENT.ASSESSMENT_SCORES s
-        JOIN ASSESSMENT.VALIDATOR_DECISIONS d
-            ON s.RUN_ID = d.RUN_ID
-            AND s.SOURCE_ID = d.SOURCE_ID
-        WHERE d.DECISION IN ('ACCEPT', 'DOWNGRADE')
-        QUALIFY ROW_NUMBER() OVER (
-            PARTITION BY s.SOURCE_ID ORDER BY d.DECIDED_AT DESC
-        ) = 1;
+        CALL <AGENT_DB>.ASSESSMENT.SP_DECIDE_ASSESSMENT('<RUN_ID>', '<SOURCE_ID>', 'ACCEPT', 'READY', 'Meets thresholds');
+        CALL <AGENT_DB>.ASSESSMENT.SP_DECIDE_ASSESSMENT('<RUN_ID>', '<SOURCE_ID>', 'RETURN_FOR_REMEDIATION', 'NOT_READY',
+             'Duplicate keys', 'Client to dedupe CUSTOMER_ID and reload');
 
-5. Create a semantic view so Cortex Analyst can answer readiness questions.
-
-        CREATE OR REPLACE SEMANTIC VIEW ASSESSMENT.READINESS_SV
-            TABLES (
-                SCORES AS ASSESSMENT.ASSESSMENT_SCORES
-                    PRIMARY KEY (RUN_ID, SOURCE_ID)
-            )
-            FACTS (
-                SCORES.READINESS_VALUE AS READINESS_SCORE
-            )
-            DIMENSIONS (
-                SCORES.SOURCE_NAME AS SOURCE_SYSTEM,
-                SCORES.RISK AS RISK_LEVEL,
-                SCORES.BAND AS READINESS_BAND
-            )
-            METRICS (
-                SCORES.AVERAGE_READINESS AS AVG(SCORES.READINESS_VALUE),
-                SCORES.SOURCE_COUNT AS COUNT(SCORES.SOURCE_ID)
-            )
-            COMMENT = 'Readiness scores and risk levels for assessed sources';
-
-6. Test Cortex Analyst with typical questions, such as which sources are not ready, how readiness differs by source system, and how scores changed across runs.
+5. Approve the handoff with `CONTROL.SP_RECORD_DECISION`. `SP_GATE_ASSESSMENT` requires a decision on every source in the run, with at least one accepted or downgraded. The project then waits for Segment 2.
+6. Downstream contracts: `V_APPROVED_SOURCES` (latest decision per source is ACCEPT or DOWNGRADE, with conditions) and `V_REVIEWED_SENSITIVE_FIELDS`.
+7. `READINESS_SV` backs the agent's `readiness_analyst` tool and can be used in Snowflake Intelligence. Example questions: which sources are not ready, how readiness differs by source system, and how scores changed across runs.
 
 ## Coding Conventions
 
-- Require a rationale and named decision maker for every decision.
-- Never overwrite an earlier decision; add a new record instead.
-- Never let the agent record a decision on behalf of the Lead Validator.
-- Filter by the latest RUN_ID when reporting current readiness.
-- Limit review data to the access level of each reviewer.
+- Require a rationale and a named decision maker for every decision.
+- Never overwrite a decision; add a new row.
+- Report current readiness from the latest RUN_ID per source.
+- Limit review data to each reviewer's access level.

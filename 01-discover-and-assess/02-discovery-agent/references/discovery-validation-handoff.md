@@ -1,83 +1,57 @@
 ---
 name: discovery-validation-handoff
-description: This skill defines how a Discovery Agent packages inventories, dependency maps, flagged risks, and unresolved findings for Lead Validator review, then records decisions and releases confirmed scope through Snowflake tables, Snowflake Horizon, and Cortex Agents. Use this skill for any task involving discovery reports, validator review packages, scope confirmation, disputed findings, decision logs, audit trails, or handoff to the Data Assessment Agent, including migration readiness summaries, exception queues, and approved source lists.
+description: This skill defines how the Discovery Agent packages findings for Lead Validator review through build_review_package and submit_handoff, how decisions are recorded individually or in bulk, and how the approval gate releases confirmed scope to the Data Assessment Agent. Use this skill for any task involving discovery review packages, scope confirmation, disputed findings, decision history, or the V_CONFIRMED_SCOPE contract.
 ---
 
 # Discovery Validation Handoff
 
 ## Overview
 
-This skill covers the Hand Off phase of the Discovery Agent. It gives the Lead Validator the evidence needed to confirm scope and resolve ambiguous or disputed findings.
+This skill covers the Hand-off phase. `build_review_package` turns the sweep into one finding per decision, each with a recommendation and evidence. The Lead Validator decides them; the agent never does.
 
 ## When to Use
 
-- Prepare a discovery review package.
-- Summarize assets, dependencies, and flagged risks.
-- Record scope confirmation or rejection.
-- Resolve disputed discovery findings.
-- Release confirmed sources to the Data Assessment Agent.
+- Build the scope review screen.
+- Decide findings, including in bulk.
+- Send the agent back for more evidence.
+- Release scope to Data Assessment.
 
 ## Instructions
 
-1. Assemble the package only after all source phases are complete or explicitly marked partial.
-2. Include the following sections:
-    - Sweep coverage and limitations
-    - New, changed, removed, and unverified assets
-    - Inventory summary by source and asset type
-    - Upstream and downstream dependency map
-    - Undocumented, orphaned, and unresolved components
-    - Findings that require a human decision
-3. Rank findings by business impact, dependency reach, and confidence.
-4. Present evidence and recommendations without making the final decision.
-5. Require a decision and rationale from the Lead Validator for each finding.
-6. Treat decisions as append-only so the audit trail remains intact.
-7. Release only `CONFIRMED` assets to the Data Assessment Agent.
-8. Reopen a decision when a later sweep materially changes the affected asset or dependency.
+1. `build_review_package` refuses to run until extraction, catalog and dependency phases are finished. It then generates SCOPE, ORPHAN_CANDIDATE, REMOVAL, UNDOCUMENTED, UNRESOLVED_DEPENDENCY, PARTIAL_COVERAGE and CIRCULAR_DEPENDENCY findings, without duplicates on rerun. It closes the sweep as COMPLETED or PARTIAL and returns coverage, changes, inventory, dependencies, findings by type and the top 20 by priority.
+2. SCOPE recommendations follow fixed rules:
+    - LIKELY_OUT_OF_SCOPE when the name matches `.*(_BKP|_BAK|_BACKUP|_OLD|_TMP|_TEMP|_TEST|_COPY|_ARCHIVE|_DEPRECATED)[0-9_]*$` (case-insensitive);
+    - INVESTIGATE for a native asset with no current edges and no recent access (usage evidence required);
+    - IN_SCOPE otherwise.
 
-Create the decision log:
+   Priority is `LEAST(100, 10 × downstream + 5 × upstream + 10 if NEW + 5 if TABLE)`. Other findings use fixed priorities:
 
-    CREATE TABLE IF NOT EXISTS DISCOVERY_DB.VALIDATION.DISCOVERY_DECISION (
-        DECISION_ID         STRING NOT NULL,
-        SWEEP_ID            STRING NOT NULL,
-        ASSET_ID            STRING,
-        FINDING_TYPE        STRING NOT NULL,
-        AGENT_SUMMARY       STRING NOT NULL,
-        EVIDENCE            VARIANT,
-        DECISION_STATUS     STRING NOT NULL,
-        DECISION_RATIONALE  STRING,
-        DECIDED_BY          STRING,
-        DECIDED_AT          TIMESTAMP_NTZ,
-        CONSTRAINT PK_DISCOVERY_DECISION PRIMARY KEY (DECISION_ID)
-    );
+    | Finding | Priority |
+    | --- | --- |
+    | PARTIAL_COVERAGE | 90 |
+    | CIRCULAR_DEPENDENCY | 70 |
+    | REMOVAL | 60 |
+    | UNRESOLVED_DEPENDENCY | 50 |
+    | UNDOCUMENTED | 25 |
+    | ORPHAN_CANDIDATE | 20 |
+    | REQUIREMENT_COVERAGE_GAP from `add_finding` | 80 |
 
-Use these decision values: `PENDING`, `CONFIRMED`, `REJECTED`, `DISPUTED`, and `NEEDS_MORE_EVIDENCE`.
+    UNDOCUMENTED and UNRESOLVED_DEPENDENCY are one finding per source, with a count and a sample of names.
+3. A SCOPE finding is raised for an asset that is new, changed, or has never been confirmed or rejected, so already-settled assets do not come back every sweep.
+4. The handoff payload contains `sweep_id`, `coverage`, `inventory`, `changes`, `dependencies`, `findings_by_type`, `top_findings`, `requirement_coverage_gaps`, `reviewer_comments_addressed` and `recommended_next_step`.
+5. Decide findings:
 
-Expose the latest confirmed scope for the Data Assessment Agent:
+        CALL <AGENT_DB>.DISCOVERY.SP_DECIDE_DISCOVERY_BULK('<SWEEP_ID>', 'SCOPE', 'IN_SCOPE', 'CONFIRMED', 'Reviewed list with client');
+        CALL <AGENT_DB>.DISCOVERY.SP_DECIDE_DISCOVERY_FINDING('<FINDING_ID>', 'DISPUTED', 'Owner says this feeds payroll');
 
-    CREATE OR REPLACE VIEW DISCOVERY_DB.VALIDATION.V_CONFIRMED_SCOPE AS
-    SELECT
-        A.ASSET_ID,
-        A.SOURCE_SYSTEM_ID,
-        A.ASSET_TYPE,
-        A.ASSET_QUALIFIED_NAME,
-        D.SWEEP_ID,
-        D.DECIDED_BY,
-        D.DECIDED_AT
-    FROM DISCOVERY_DB.CATALOG.DISCOVERED_ASSET A
-    JOIN DISCOVERY_DB.VALIDATION.DISCOVERY_DECISION D
-        ON A.ASSET_ID = D.ASSET_ID
-    WHERE D.FINDING_TYPE = 'SCOPE'
-    QUALIFY ROW_NUMBER() OVER (
-        PARTITION BY D.ASSET_ID
-        ORDER BY D.DECIDED_AT DESC NULLS LAST
-    ) = 1
-        AND D.DECISION_STATUS = 'CONFIRMED';
+6. Decide the handoff with `CONTROL.SP_RECORD_DECISION`:
+    - **MODIFY** when anything is DISPUTED or NEEDS_MORE_EVIDENCE. The agent opens a new sweep, gathers evidence, and adds findings.
+    - **APPROVE** runs `SP_GATE_DISCOVERY`: every finding must be CONFIRMED or REJECTED, with at least one asset in scope.
+
+7. Data Assessment reads `DISCOVERY.V_CONFIRMED_SCOPE`, the latest SCOPE decision per asset that equals CONFIRMED.
 
 ## Coding Conventions
 
-- Never auto-confirm scope or auto-resolve disputed findings.
-- Link every summary statement to catalog, dependency, or sweep evidence.
-- Keep agent recommendations separate from human decisions.
-- Use controlled values for finding types and decision statuses.
-- Preserve full decision history, including reversals.
-- Clearly label partial coverage and unresolved findings.
+- Keep agent recommendations (`DISCOVERY_FINDING`) separate from human decisions (`DECISIONS.DISCOVERY_DECISION`).
+- Decisions are append-only; reversals are new rows.
+- Label partial coverage plainly in the summary.

@@ -1,65 +1,42 @@
 ---
 name: requirements-validation-handoff
-description: This skill defines how the Requirements Agent packages a draft baseline for the Lead Validator, records approve, edit, and reject decisions, and publishes versioned approved requirements through Snowflake tables, views, and Streams and Tasks. Use this skill for any task involving human-in-the-loop review, Lead Validator workflows, requirement approval, baseline sign-off, reviewer queues, version control, change requests, or downstream handoff to Architect & Design agents.
+description: This skill defines how the Requirements Agent submits its draft baseline through submit_handoff, how the Lead Validator records approve, edit, and reject decisions and resolves findings, and how the approval gate publishes a numbered baseline for downstream agents. Use this skill for any task involving the requirements handoff payload, review queues, decision procedures, MODIFY loops for unclear client requirements, baseline sign-off, or downstream release.
 ---
 
 # Requirements Validation and Handoff
 
 ## Overview
 
-This skill covers the Hand-off phase. It gives the Lead Validator a clean, conflict-flagged draft and ensures that no requirement moves downstream without a recorded human decision.
+This skill covers the Hand-off phase. The agent ends every run with exactly one `submit_handoff`. The Lead Validator works at two levels: each requirement, then the handoff as a whole.
 
 ## When to Use
 
-- Build or update the Lead Validator review queue.
-- Record approve, edit, or reject decisions.
-- Publish a new baseline version.
-- Reopen requirements when intake material changes.
+- Build the app's review screens.
+- Decide requirements or resolve findings.
+- Send the agent back with comments when the client's needs are still unclear.
+- Release the approved baseline to Discovery.
 
 ## Instructions
 
-1. Create an immutable decision log.
+1. The handoff payload contains `requirements_total`, `by_type`, `top_priorities`, `open_findings_by_type`, `blocking_findings`, `failed_documents`, `reviewer_comments_addressed` (revisions) and `recommended_next_step`. `open_questions_json` holds the clarification questions for the client.
+2. Show reviewers `REQUIREMENTS.V_REVIEW_QUEUE`, ordered by open contradictions and then rank. Each row includes its sources and open findings.
+3. Resolve blocking findings, then decide each requirement:
 
-        CREATE TABLE IF NOT EXISTS VALIDATION_DECISION (
-            DECISION_ID STRING DEFAULT UUID_STRING(),
-            REQUIREMENT_ID STRING NOT NULL,
-            REQUIREMENT_VERSION NUMBER NOT NULL,
-            DECISION STRING NOT NULL,
-            ORIGINAL_STATEMENT STRING NOT NULL,
-            FINAL_STATEMENT STRING,
-            REASON STRING,
-            DECIDED_BY STRING DEFAULT CURRENT_USER(),
-            DECIDED_AT TIMESTAMP_TZ DEFAULT CURRENT_TIMESTAMP()
-        );
+        CALL <AGENT_DB>.REQUIREMENTS.SP_RESOLVE_FINDING('<FINDING_ID>', 'Client chose daily refresh');
+        CALL <AGENT_DB>.REQUIREMENTS.SP_DECIDE_REQUIREMENT('<REQ_ID>', 'APPROVE');
+        CALL <AGENT_DB>.REQUIREMENTS.SP_DECIDE_REQUIREMENT('<REQ_ID>', 'EDIT', 'Reason', 'New wording', 'New criteria');
+        CALL <AGENT_DB>.REQUIREMENTS.SP_DECIDE_REQUIREMENT('<REQ_ID>', 'REJECT', 'Out of scope');
 
-2. Present each requirement with its rank, rationale, source citations, confidence, and open findings.
-3. List contradictions and high-priority items first.
-4. Require one decision for each requirement:
+4. Decide the handoff:
+    - **MODIFY** with comments when the understanding is not right yet. The agent reruns on its thread, sees earlier turns, and answers each comment. Use this loop between client discovery sessions.
+    - **APPROVE** runs `SP_GATE_REQUIREMENTS`. It blocks while any current requirement is undecided, if nothing is approved, or if an approved item has no source lineage. On success it writes baseline vN to `DECISIONS.REQUIREMENT_BASELINE` and queues Discovery.
+    - **REJECT** puts the project ON_HOLD.
 
-   - `APPROVE`: Accept the statement unchanged.
-   - `EDIT`: Save the validated wording, increment the version, and approve it.
-   - `REJECT`: Exclude the requirement and record the reason.
-
-5. Block approval while a blocking finding remains open.
-6. Publish only approved requirements through a stable view.
-
-        CREATE OR REPLACE VIEW APPROVED_REQUIREMENTS_V AS
-        SELECT
-            PROGRAM_ID, REQUIREMENT_ID, VERSION,
-            REQUIREMENT_TYPE, STATEMENT,
-            ACCEPTANCE_CRITERIA, OBJECTIVE_ID,
-            PRIORITY_SCORE, PRIORITY_RANK
-        FROM REQUIREMENT
-        WHERE STATUS = 'APPROVED';
-
-7. Create a numbered baseline snapshot when the Lead Validator signs off.
-8. When new intake affects an approved requirement, create a new draft version and return it for review. Do not change the approved version in place.
-9. Notify downstream teams with the baseline version and a summary of changes.
+5. Downstream agents use `REQUIREMENTS.V_APPROVED_REQUIREMENTS` and reference the baseline version.
+6. After a scope change, call `CONTROL.SP_REOPEN_AGENT`. The agent creates new draft versions, and downstream approvals become SUPERSEDED until the new baseline is approved.
 
 ## Coding Conventions
 
-- Grant write access for decisions only to the Lead Validator role.
-- Prevent service roles from setting `APPROVED` or `REJECTED`.
-- Treat decision records as append-only.
-- Require a reason for edits and rejections.
-- Reference a baseline version in all downstream work.
+- Decisions are append-only and need a reason for EDIT and REJECT.
+- The agent's role cannot write to `DECISIONS`; approval is enforced by grants, not by the prompt.
+- Sign-off with the client happens outside Snowflake; record the outcome as the Lead Validator's decision.

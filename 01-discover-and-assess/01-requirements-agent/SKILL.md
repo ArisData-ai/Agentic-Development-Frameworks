@@ -1,91 +1,70 @@
 ---
 name: requirements-agent-workflow
-description: This skill defines the end-to-end Requirements Agent workflow that converts stakeholder notes, tickets, meeting transcripts, and policy documents into a structured, prioritized, and validated requirements baseline through Cortex Agents, Cortex Search, and Snowflake Horizon. Use this skill for any task involving building, configuring, running, or troubleshooting the Requirements Agent, orchestrating intake through Lead Validator review, creating a requirements baseline, or starting a data modernization or migration program.
+description: This skill defines the Requirements Agent, a Cortex Agent that autonomously turns stakeholder notes, tickets, meeting transcripts, and policy documents into a cited, prioritized, conflict-flagged requirements baseline through custom tools, Cortex Search, and AI functions. Use this skill for any task involving deploying, running, chaining, revising, or troubleshooting the Requirements Agent, Lead Validator requirement review, baseline sign-off, or clarification questions for client discovery sessions.
 ---
 
 # Requirements Agent Workflow
 
 ## Overview
 
-The Requirements Agent turns scattered business inputs into a prioritized requirements baseline before project work begins. It belongs to Segment 1, Discover & Assess. The agent follows a sense, act, and hand-off pattern, and the Lead Validator retains final authority over every requirement.
+The Requirements Agent is the first agent in Segment 1, Discover & Assess. It is created as the Cortex Agent `<AGENT_DB>.<AGENT_SCHEMA>.REQUIREMENTS_AGENT`, so the orchestrator chains it by name through `DATA_AGENT_RUN`.
+
+The agent does the whole task itself. It processes new intake, extracts requirements with citations, finds conflicts and gaps, adds its own gap analysis against business objectives, ranks the results, and submits one handoff. It works with the team's real delivery pattern: when client requirements are unclear, it produces clarification questions for the next discovery session, and the Lead Validator sends it back with MODIFY until the understanding is right. Humans write the proposed solution; the agent never approves a requirement.
 
 ## When to Use
 
-- Deploy or configure the Requirements Agent for a new program.
-- Run the full workflow from intake to baseline.
-- Determine which phase owns a task or failure.
-- Prepare an approved baseline for downstream Architect & Design agents.
+- Deploy or redeploy the Requirements Agent.
+- Run it for a project, or rerun it after reviewer comments or new client material.
+- Review and sign off requirements as the Lead Validator.
+- Trace an approved requirement to its source and decision.
 
 ## Instructions
 
-1. Create the shared objects in `REQ_DB.REQ_CORE`.
+1. Build with Cortex Code after the platform orchestration exists, in this order:
+    - objects from `references/requirements-data-model.md`;
+    - tool procedures from `references/requirements-agent-specification.md`, with behaviour from the intake, extraction and handoff references;
+    - human-side procedures and the gate `SP_GATE_REQUIREMENTS` from `references/requirements-validation-handoff.md`;
+    - the CREATE AGENT statement from `references/requirements-agent-specification.md`.
 
-        CREATE TABLE IF NOT EXISTS BUSINESS_OBJECTIVE (
-            OBJECTIVE_ID STRING PRIMARY KEY,
-            PROGRAM_ID STRING NOT NULL,
-            OBJECTIVE_TEXT STRING NOT NULL,
-            OBJECTIVE_WEIGHT NUMBER(3,2) NOT NULL
-        );
+   The segment SKILL.md registers the agent in `CONTROL.AGENT_REGISTRY`.
 
-        CREATE TABLE IF NOT EXISTS REQUIREMENT (
-            REQUIREMENT_ID STRING PRIMARY KEY,
-            PROGRAM_ID STRING NOT NULL,
-            REQUIREMENT_TYPE STRING NOT NULL,
-            STATEMENT STRING NOT NULL,
-            ACCEPTANCE_CRITERIA STRING,
-            OBJECTIVE_ID STRING,
-            PRIORITY_SCORE NUMBER(5,2),
-            PRIORITY_RANK NUMBER,
-            STATUS STRING DEFAULT 'DRAFT',
-            VERSION NUMBER DEFAULT 1,
-            UPDATED_AT TIMESTAMP_TZ DEFAULT CURRENT_TIMESTAMP()
-        );
+2. Feed intake through the app:
+    - Files go to `@<AGENT_DB>.REQUIREMENTS.INTAKE_STAGE/<PROJECT_ID>/<transcripts|notes|tickets|policies|other>/`.
+    - Tickets go through `REQUIREMENTS.SP_ADD_TICKET`.
+    - Objectives go through `REQUIREMENTS.SP_ADD_OBJECTIVE`.
 
-2. Run the phases in order:
+3. The agent runs this sequence on every INITIAL run:
 
-   - **Sense:** Detect, parse, and index new intake material.
-   - **Act:** Extract requirements, flag conflicts and gaps, and rank the results.
-   - **Hand off:** Submit the draft baseline to the Lead Validator.
-   - **Govern:** Apply access controls and preserve lineage throughout.
+        get_project_context -> process_intake (repeat) -> extract_requirements (repeat)
+        -> detect_findings -> search_intake + add_finding (gap check per objective)
+        -> prioritize_requirements -> get_requirements_summary -> submit_handoff
 
-3. Register the Cortex Agent with intake search as a tool.
+    On REVISION or REOPEN runs it reads the reviewer comments on its thread, uses `revise_requirement` and `add_finding`, re-extracts only new intake, then re-ranks and hands off with a comment-by-comment change list.
 
-        CREATE OR REPLACE AGENT REQ_DB.REQ_CORE.REQUIREMENTS_AGENT
-            FROM SPECIFICATION
-            $$
-            models:
-              orchestration: auto
-            instructions:
-              orchestration: >
-                Extract requirements only from indexed intake material.
-                Cite a source for every requirement. Flag conflicts and
-                gaps; never resolve them silently. Never approve a
-                requirement.
-            tools:
-              - tool_spec:
-                  type: cortex_search
-                  name: intake_search
-                  description: Searches program intake material.
-            tool_resources:
-              intake_search:
-                name: REQ_DB.REQ_CORE.INTAKE_SEARCH
-                max_results: 10
-            $$;
+4. The Lead Validator reviews `REQUIREMENTS.V_REVIEW_QUEUE` (contradictions first, then rank) and decides each requirement:
 
-4. Enforce the requirement lifecycle: `DRAFT` to `IN_REVIEW`, then `APPROVED` or `REJECTED`.
-5. Release only `APPROVED` requirements to downstream agents.
+        CALL <AGENT_DB>.REQUIREMENTS.SP_RESOLVE_FINDING('<FINDING_ID>', 'Client confirmed daily refresh');
+        CALL <AGENT_DB>.REQUIREMENTS.SP_DECIDE_REQUIREMENT('<REQ_ID>', 'APPROVE');
+        CALL <AGENT_DB>.REQUIREMENTS.SP_DECIDE_REQUIREMENT('<REQ_ID>', 'EDIT', 'Clarified', 'The data must ...');
+
+5. Approving the handoff runs `SP_GATE_REQUIREMENTS`. It requires every current requirement to be decided, at least one to be approved, and lineage on every approved item. It then writes a numbered snapshot to `DECISIONS.REQUIREMENT_BASELINE`.
+6. Downstream agents read only `REQUIREMENTS.V_APPROVED_REQUIREMENTS`.
 
 ## Coding Conventions
 
-- Use uppercase Snowflake identifiers and `REQ_` prefixes for program-level objects.
-- Format requirement IDs as `<PROGRAM_ID>-REQ-<0001>`.
-- Scope every query and write by `PROGRAM_ID`.
-- Keep agent instructions in version control.
-- Use idempotent DDL and `MERGE` statements so reruns do not create duplicates.
+- Format requirement IDs as `<PROJECT_ID>-REQ-0001`; versions increment, and approved versions are never edited in place.
+- Scope every query, search and write by `PROJECT_ID`.
+- Reject extracted items without valid `source_chunk_ids`.
+- Keep scoring weights in `DECISIONS.REQ_SCORING_CONFIG`; only the Lead Validator changes them.
+- Record model name and prompt version on every extracted requirement.
+- Use idempotent DDL and MERGE so reruns do not duplicate work.
 
 ## References
 
-- `references/requirements-intake-indexing.md`: Intake detection, parsing, chunking, and Cortex Search indexing.
-- `references/requirements-extraction-prioritization.md`: Requirement extraction, conflict and gap detection, and objective-based ranking.
-- `references/requirements-validation-handoff.md`: Lead Validator review, decisions, baseline versioning, and downstream release.
-- `references/requirements-governance-lineage.md`: Source document governance, access control, traceability, and audit evidence.
+- `references/requirements-review-screen.md`: Review app screen `requirements_review`: setup, review and settings pages.
+- `references/requirements-data-model.md`: Tables, views, search service, policies and seed rows.
+- `references/requirements-agent-specification.md`: CREATE AGENT contract, instructions, tools, procedure signatures.
+- `references/requirements-intake-indexing.md`: Intake detection, parsing, chunking, project-filtered search.
+- `references/requirements-extraction-prioritization.md`: Extraction contract, findings, gap analysis, ranking.
+- `references/requirements-validation-handoff.md`: Handoff payload, Lead Validator decisions, gate, baseline.
+- `references/requirements-governance-lineage.md`: Roles, masking, row access, traceability.

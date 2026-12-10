@@ -1,81 +1,57 @@
 ---
 name: requirements-extraction-prioritization
-description: This skill defines how the Requirements Agent extracts functional and data requirements from indexed intake content, flags conflicts and gaps, and ranks each requirement against stated business objectives through Cortex Agents, Cortex Search, and Snowflake AI functions. Use this skill for any task involving requirement extraction, deduplication, conflict detection, gap analysis, acceptance criteria drafting, objective traceability, prioritization, or draft requirements baseline generation.
+description: This skill defines how the Requirements Agent extracts cited functional and data requirements, detects conflicts, duplicates, ambiguity and gaps, performs its own objective coverage analysis, and ranks requirements through the extract_requirements, detect_findings, add_finding, revise_requirement, and prioritize_requirements tools. Use this skill for any task involving the extraction contract, finding types and severities, clarification questions, revision runs, or prioritization weights.
 ---
 
 # Requirements Extraction and Prioritization
 
 ## Overview
 
-This skill covers the Act phase. It converts indexed content into structured requirements, exposes contradictions and missing information, and produces a ranked draft for human review.
+This skill covers the Act phase. Deterministic tools give complete coverage of the intake; the agent's own reasoning adds the judgement a business analyst would apply, such as whether each objective is really supported.
 
 ## When to Use
 
-- Extract requirements from new intake material.
-- Separate functional requirements from data requirements.
-- Identify duplicates, conflicts, ambiguity, or missing details.
-- Rank requirements against program objectives.
+- Change the extraction prompt or contract.
+- Understand why a finding was raised or why it blocks approval.
+- Recalibrate ranking.
+- Handle reviewer comments in a REVISION run.
 
 ## Instructions
 
-1. Retrieve relevant chunks through `INTAKE_SEARCH`, filtered by `PROGRAM_ID`.
-2. Request structured output from `AI_COMPLETE` with an approved model and this contract:
+1. `extract_requirements` sends unprocessed chunks to `AI_COMPLETE`, one document at a time in batches of `EXTRACTION_BATCH_CHUNKS`, with this contract:
 
-        {
-          "requirements": [
-            {
-              "type": "FUNCTIONAL | DATA",
-              "statement": "The system must ...",
-              "acceptance_criteria": "string or null",
-              "objective_id": "string or null",
-              "source_chunk_ids": ["string"],
-              "confidence": 0.0
-            }
-          ]
-        }
+        {"requirements": [{"type": "FUNCTIONAL | DATA", "statement": "The system must ...",
+          "acceptance_criteria": null, "objective_id": null, "is_mandatory": false,
+          "is_testable": true, "source_chunk_ids": ["DOC-...-C0001"], "confidence": 0.8}]}
 
-3. Reject any item that has no valid `source_chunk_ids`.
-4. Write each requirement as one testable statement. Preserve business terms from the source.
-5. Store findings in `REQUIREMENT_FINDING` with these types:
+    It rejects items with an invalid type, an empty statement, or no citation from the batch. It drops objective ids that do not exist. A batch that fails twice becomes a GAP finding asking for manual review. The agent calls the tool again while `remaining_batches > 0`.
 
-   - `CONTRADICTION`: Requirements or sources disagree.
-   - `DUPLICATE`: Statements express the same need.
-   - `AMBIGUOUS`: The statement cannot be tested as written.
-   - `MISSING_ACCEPTANCE_CRITERIA`: No measurable outcome exists.
-   - `NO_OBJECTIVE_LINK`: No stated objective supports the requirement.
+2. `detect_findings` adds:
 
-6. Link duplicates to a proposed primary requirement, but retain every source reference.
-7. Preserve both sides of a contradiction for the Lead Validator.
-8. Rank requirements using configurable weights.
+    | Finding | Severity | Raised by |
+    | --- | --- | --- |
+    | `MISSING_ACCEPTANCE_CRITERIA` | WARNING | rule |
+    | `NO_OBJECTIVE_LINK` | WARNING | rule |
+    | `AMBIGUOUS` (not testable) | BLOCKING | rule |
+    | `GAP` (objective with no requirement) | WARNING | rule |
+    | `DUPLICATE` (links a proposed primary) | WARNING | AI |
+    | `CONTRADICTION` (keeps both sides) | BLOCKING | AI |
+    | `GAP` (missing data-platform need) | WARNING | AI |
 
-        UPDATE REQUIREMENT r
-        SET PRIORITY_SCORE = s.SCORE,
-            PRIORITY_RANK = s.SCORE_RANK
-        FROM (
-            SELECT
-                req.REQUIREMENT_ID,
-                (
-                    0.50 * COALESCE(o.OBJECTIVE_WEIGHT, 0)
-                    + 0.30 * req.MANDATE_FLAG
-                    + 0.20 * req.DEPENDENCY_FACTOR
-                ) * 100 AS SCORE,
-                RANK() OVER (
-                    PARTITION BY req.PROGRAM_ID
-                    ORDER BY SCORE DESC
-                ) AS SCORE_RANK
-            FROM REQUIREMENT_SCORING_INPUT req
-            LEFT JOIN BUSINESS_OBJECTIVE o
-                ON req.OBJECTIVE_ID = o.OBJECTIVE_ID
-        ) s
-        WHERE r.REQUIREMENT_ID = s.REQUIREMENT_ID;
+    It also sets `DEPENDENCY_FACTOR` for requirements that enable others. Each finding carries a clarification question for the next client session where one makes sense. Open duplicates are never re-raised.
 
-9. Store a short ranking rationale with each requirement.
-10. Set completed requirements to `DRAFT` and leave final decisions to the Lead Validator.
+3. The agent then searches intake per objective and records real gaps with `add_finding`, with its own questions.
+4. `prioritize_requirements` scores every current, non-rejected requirement:
+
+        SCORE = (W_OBJECTIVE * OBJECTIVE_WEIGHT + W_MANDATE * IS_MANDATORY + W_DEPENDENCY * DEPENDENCY_FACTOR) * 100
+
+    Weights come from `DECISIONS.REQ_SCORING_CONFIG` (project row first, then `'*'`, default 0.50/0.30/0.20). A rationale string is stored, and DRAFT moves to IN_REVIEW.
+
+5. In REVISION runs, `revise_requirement` creates a new DRAFT version. An undecided previous draft is marked SUPERSEDED. An approved version stays in the baseline until the new one is decided.
 
 ## Coding Conventions
 
-- Validate model output against the JSON contract before writing to tables.
-- Do not invent acceptance criteria, owners, or objectives.
+- Never invent acceptance criteria, owners or objectives; null is the honest answer.
 - Treat confidence as a review signal, never as approval.
-- Keep scoring weights in a configuration table for each program.
-- Retain the model name, prompt version, and extraction timestamp.
+- Keep model name and `PROMPT_VERSION` on every row; bump the version when the prompt changes.
+- Only the Lead Validator changes weights (`SP_SET_SCORING_WEIGHTS`).

@@ -1,85 +1,42 @@
 ---
 name: discovery-source-metadata-extraction
-description: This skill defines how a Discovery Agent extracts metadata from source systems, stores versioned snapshots, and classifies new, changed, and removed assets through Openflow, Snowflake tables, and Cortex Agents. Use this skill for any task involving source connectivity, schema scanning, job or interface extraction, metadata snapshots, or change detection, including Openflow connector setup and scans of Teradata, Oracle, SQL Server, SAP, Informatica, SSIS, Airflow, Control-M, files, and APIs.
+description: This skill defines how the Discovery Agent starts or resumes sweeps and captures versioned metadata snapshots per source through the start_sweep and extract_source_metadata tools, reading Snowflake INFORMATION_SCHEMA or Openflow-landed metadata. Use this skill for any task involving source registration, metadata access approval, sweep resume, snapshot contents, change hashing, or extraction failures for Snowflake, Oracle, SQL Server, Teradata, SAP, Informatica, SSIS, Airflow, or Control-M sources.
 ---
 
 # Discovery Source Metadata Extraction
 
 ## Overview
 
-This skill covers the Sense phase of the Discovery Agent. It captures metadata about systems, schemas, jobs, and interfaces, then compares each sweep with the previous snapshot to find changes.
+This skill covers the Sense phase. Each sweep has one EXTRACT row per source plus CATALOG, DEPENDENCIES and PACKAGE rows in `DISCOVERY.DISCOVERY_SWEEP`. Each phase's status lets a later run resume exactly where the last one stopped.
 
 ## When to Use
 
-- Connect a new source system to discovery.
-- Configure metadata extraction through Openflow.
-- Capture schemas, tables, views, procedures, jobs, or interfaces.
-- Detect new, changed, or removed assets between sweeps.
-- Investigate missing or incomplete source metadata.
+- Register a source or change its access approval.
+- Connect a non-Snowflake platform through Openflow.
+- Investigate a SKIPPED, FAILED or PARTIAL source.
 
 ## Instructions
 
-1. Confirm that the source owner has approved read-only metadata access.
-2. Use Openflow where a suitable connection is available. For unsupported sources, use an approved export and record the extraction method.
-3. Capture metadata only. Do not extract business records for discovery.
-4. Store each asset as an immutable snapshot record with a stable qualified name.
-5. Exclude volatile fields, such as row counts or last-read timestamps, from the change hash unless they are part of the discovery requirement.
-6. Compare the snapshot only with the latest complete sweep for that source.
-7. Mark inaccessible assets as `UNVERIFIED`. Do not classify them as removed.
+1. `start_sweep` reuses the latest sweep whose PACKAGE phase is not finished and resets any RUNNING phase. Otherwise it creates `SWP-...` with every active source PENDING. It returns `NO_SOURCES` if nothing is registered, and the agent then submits a BLOCKED handoff.
+2. `extract_source_metadata` per source:
+    - SKIPPED with a reason when `ACCESS_APPROVED` is false.
+    - `SNOWFLAKE_NATIVE`: inserts SCHEMA, TABLE/VIEW (with columns and view definition) and PROCEDURE assets from `<DB>.INFORMATION_SCHEMA`, filtered by `SCHEMA_FILTER`.
+    - Landed sources: the latest row per asset from `METADATA_LANDING`. FAILED when nothing has landed.
+    - Reruns delete and replace that source's snapshot for the same sweep.
+    - Status is COMPLETED, PARTIAL (some queries failed) or FAILED (nothing captured), with the error stored.
+3. Openflow or export contract for landed sources:
 
-Create the snapshot table:
+        INSERT INTO <AGENT_DB>.DISCOVERY.METADATA_LANDING
+            (SOURCE_SYSTEM_ID, ASSET_TYPE, ASSET_QUALIFIED_NAME, ATTRIBUTES, EXTRACTION_METHOD)
+        SELECT '<SOURCE_ID>', 'TABLE', 'BILLING.INVOICE',
+               PARSE_JSON('{"comment":"Invoices","columns":[...],"volatile":{"row_count":120000}}'),
+               'OPENFLOW_ORACLE_METADATA';
 
-    CREATE TABLE IF NOT EXISTS DISCOVERY_DB.RAW.SOURCE_METADATA_SNAPSHOT (
-        SWEEP_ID                STRING NOT NULL,
-        SOURCE_SYSTEM_ID        STRING NOT NULL,
-        ASSET_TYPE              STRING NOT NULL,
-        ASSET_QUALIFIED_NAME    STRING NOT NULL,
-        ATTRIBUTES              VARIANT,
-        ATTRIBUTES_HASH         STRING NOT NULL,
-        EXTRACTION_METHOD       STRING NOT NULL,
-        CAPTURED_AT             TIMESTAMP_NTZ
-            DEFAULT CURRENT_TIMESTAMP()
-    );
-
-Classify changes between two sweeps:
-
-    SET CURRENT_SWEEP_ID = '<current_sweep_id>';
-    SET PREVIOUS_SWEEP_ID = '<previous_complete_sweep_id>';
-
-    WITH CURRENT_SNAPSHOT AS (
-        SELECT *
-        FROM DISCOVERY_DB.RAW.SOURCE_METADATA_SNAPSHOT
-        WHERE SWEEP_ID = $CURRENT_SWEEP_ID
-    ),
-    PREVIOUS_SNAPSHOT AS (
-        SELECT *
-        FROM DISCOVERY_DB.RAW.SOURCE_METADATA_SNAPSHOT
-        WHERE SWEEP_ID = $PREVIOUS_SWEEP_ID
-    )
-    SELECT
-        COALESCE(C.SOURCE_SYSTEM_ID, P.SOURCE_SYSTEM_ID)
-            AS SOURCE_SYSTEM_ID,
-        COALESCE(C.ASSET_TYPE, P.ASSET_TYPE)
-            AS ASSET_TYPE,
-        COALESCE(C.ASSET_QUALIFIED_NAME, P.ASSET_QUALIFIED_NAME)
-            AS ASSET_QUALIFIED_NAME,
-        CASE
-            WHEN P.ASSET_QUALIFIED_NAME IS NULL THEN 'NEW'
-            WHEN C.ASSET_QUALIFIED_NAME IS NULL THEN 'REMOVED'
-            ELSE 'CHANGED'
-        END AS CHANGE_TYPE
-    FROM CURRENT_SNAPSHOT C
-    FULL OUTER JOIN PREVIOUS_SNAPSHOT P
-        ON C.SOURCE_SYSTEM_ID = P.SOURCE_SYSTEM_ID
-        AND C.ASSET_TYPE = P.ASSET_TYPE
-        AND C.ASSET_QUALIFIED_NAME = P.ASSET_QUALIFIED_NAME
-    WHERE C.ATTRIBUTES_HASH IS DISTINCT FROM P.ATTRIBUTES_HASH;
+4. The change hash is `SHA2(TO_JSON(attributes))`. Volatile values sit in `VOLATILE_ATTRIBUTES` (native) or under `ATTRIBUTES:volatile` (landed) and are excluded from the hash.
 
 ## Coding Conventions
 
-- Keep snapshots append-only.
-- Normalize names consistently before hashing.
-- Serialize attributes in a stable key order before hashing.
-- Use `VARIANT` for source-specific attributes.
-- Record the extraction method for every asset.
-- Keep credentials in approved secret objects or Openflow secret management.
+- Metadata only; never land business records for discovery.
+- Snowflake database names must be plain identifiers; they are validated before use.
+- Keep credentials in Openflow secret management, never in landing rows or prompts.
+- Never report a SKIPPED, FAILED or PARTIAL source as discovered.

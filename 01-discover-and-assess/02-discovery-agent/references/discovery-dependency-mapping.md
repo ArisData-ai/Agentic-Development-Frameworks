@@ -1,106 +1,41 @@
 ---
 name: discovery-dependency-mapping
-description: This skill defines how a Discovery Agent traces upstream and downstream relationships, calculates impact paths, and flags undocumented or orphaned components through Snowflake tables, Snowflake Horizon lineage, and Cortex Agents. Use this skill for any task involving dependency maps, lineage tracing, impact analysis, hidden coupling, cycle detection, or orphan detection, including dependencies across SQL code, stored procedures, Informatica mappings, SSIS packages, Airflow DAGs, Control-M jobs, interfaces, and reports.
+description: This skill defines how the Discovery Agent builds the dependency graph from Snowflake OBJECT_DEPENDENCIES, ACCESS_HISTORY write lineage, and landed dependency metadata, keeps unresolved references as exceptions, and traces impact, cycles, and orphans through the map_dependencies and trace_impact tools. Use this skill for any task involving lineage evidence, blast radius, circular dependencies, orphan detection, or missing upstream sources.
 ---
 
 # Discovery Dependency Mapping
 
 ## Overview
 
-This skill covers the dependency portion of the Act phase. It connects cataloged assets into a dependency graph so teams can identify hidden coupling, migration risk, and redundant components.
+This skill covers the lineage part of the Act phase. Only cataloged assets are linked. Anything else stays visible as an exception, because a reference to an uncataloged object often means a source is missing from scope.
 
 ## When to Use
 
-- Trace upstream or downstream dependencies.
-- Identify the blast radius of a system or asset change.
-- Build a migration dependency map.
-- Detect circular dependencies.
-- Find undocumented or orphaned components.
+- Understand where an edge came from and how confident it is.
+- Find the blast radius of an asset.
+- Explain an orphan or unresolved-dependency finding.
 
 ## Instructions
 
-1. Collect dependency evidence from source metadata, code definitions, job configurations, interface records, and Horizon lineage where available.
-2. Link only assets that resolve to catalog records.
-3. Store unresolved references as exceptions. Do not create guessed relationships.
-4. Assign each dependency an evidence type and confidence level.
-5. Traverse dependencies with cycle protection and a depth limit.
-6. Flag an asset as a potential orphan only when it has no dependencies and no recent usage evidence.
-7. Treat orphan status as a finding. Retirement requires human review.
+1. `map_dependencies` runs after `catalog_assets` and collects evidence per extracted source:
 
-Create the dependency table:
+    | Evidence type | Source | Confidence |
+    | --- | --- | --- |
+    | `SNOWFLAKE_OBJECT_DEPENDENCIES` | `ACCOUNT_USAGE.OBJECT_DEPENDENCIES` (views, references) | HIGH |
+    | `ACCESS_HISTORY_WRITE` | `ACCOUNT_USAGE.ACCESS_HISTORY`, last 30 days of writes | MEDIUM |
+    | `LANDED_METADATA` | `DISCOVERY.DEPENDENCY_LANDING` | MEDIUM |
 
-    CREATE TABLE IF NOT EXISTS DISCOVERY_DB.LINEAGE.ASSET_DEPENDENCY (
-        UPSTREAM_ASSET_ID       STRING NOT NULL,
-        DOWNSTREAM_ASSET_ID     STRING NOT NULL,
-        DEPENDENCY_TYPE         STRING NOT NULL,
-        EVIDENCE_TYPE           STRING NOT NULL,
-        CONFIDENCE_LEVEL        STRING NOT NULL,
-        EVIDENCE                VARIANT,
-        LAST_SEEN_SWEEP_ID      STRING NOT NULL,
-        IS_CURRENT              BOOLEAN DEFAULT TRUE,
-        CONSTRAINT PK_ASSET_DEPENDENCY PRIMARY KEY (
-            UPSTREAM_ASSET_ID,
-            DOWNSTREAM_ASSET_ID,
-            DEPENDENCY_TYPE
-        )
-    );
-
-Trace downstream impact with cycle protection:
-
-    SET ROOT_ASSET_ID = '<asset_id>';
-
-    WITH RECURSIVE DOWNSTREAM_PATH AS (
-        SELECT
-            UPSTREAM_ASSET_ID,
-            DOWNSTREAM_ASSET_ID,
-            1 AS PATH_DEPTH,
-            ARRAY_CONSTRUCT(UPSTREAM_ASSET_ID, DOWNSTREAM_ASSET_ID)
-                AS ASSET_PATH
-        FROM DISCOVERY_DB.LINEAGE.ASSET_DEPENDENCY
-        WHERE UPSTREAM_ASSET_ID = $ROOT_ASSET_ID
-            AND IS_CURRENT
-
-        UNION ALL
-
-        SELECT
-            D.UPSTREAM_ASSET_ID,
-            D.DOWNSTREAM_ASSET_ID,
-            P.PATH_DEPTH + 1,
-            ARRAY_APPEND(P.ASSET_PATH, D.DOWNSTREAM_ASSET_ID)
-        FROM DISCOVERY_DB.LINEAGE.ASSET_DEPENDENCY D
-        JOIN DOWNSTREAM_PATH P
-            ON D.UPSTREAM_ASSET_ID = P.DOWNSTREAM_ASSET_ID
-        WHERE D.IS_CURRENT
-            AND P.PATH_DEPTH < 20
-            AND NOT ARRAY_CONTAINS(
-                D.DOWNSTREAM_ASSET_ID::VARIANT,
-                P.ASSET_PATH
-            )
-    )
-    SELECT *
-    FROM DOWNSTREAM_PATH
-    ORDER BY PATH_DEPTH, DOWNSTREAM_ASSET_ID;
-
-Identify assets with no recorded dependencies:
-
-    SELECT A.ASSET_ID, A.ASSET_TYPE, A.ASSET_QUALIFIED_NAME
-    FROM DISCOVERY_DB.CATALOG.DISCOVERED_ASSET A
-    WHERE A.LIFECYCLE_STATUS = 'ACTIVE'
-        AND NOT EXISTS (
-            SELECT 1
-            FROM DISCOVERY_DB.LINEAGE.ASSET_DEPENDENCY D
-            WHERE D.IS_CURRENT
-                AND (
-                    D.UPSTREAM_ASSET_ID = A.ASSET_ID
-                    OR D.DOWNSTREAM_ASSET_ID = A.ASSET_ID
-                )
-        );
+2. Edges resolve by qualified name to catalog assets of the project and MERGE into `ASSET_DEPENDENCY`. Unmatched references go to `DEPENDENCY_EXCEPTION`.
+3. For fully extracted sources, edges not seen in this sweep become `IS_CURRENT = FALSE`.
+4. If an evidence source is unavailable (edition, privileges), the phase is PARTIAL and the warning is returned. `ACCOUNT_USAGE` can lag up to 3 hours.
+5. `trace_impact(asset_id, direction, max_depth)` walks the graph with cycle protection and a depth limit of 20 or less.
+6. `build_review_package` uses the graph for:
+    - **Priority:** 10 points per downstream dependent and 5 per upstream dependency.
+    - **Orphans:** an asset is flagged only when it has no current edges and no access in `USAGE_LOOKBACK_DAYS`. Without usage evidence nothing is labelled an orphan.
+    - **Cycles:** depth-first search over current edges, up to 20 cycles.
 
 ## Coding Conventions
 
-- Keep the direction consistent: upstream assets feed downstream assets.
-- Store dependency evidence for every edge.
-- Separate confirmed, inferred, and unresolved relationships.
-- Use cycle guards and depth limits in recursive queries.
-- Keep unresolved references visible in the review package.
-- Validate usage evidence before labeling an asset as orphaned.
+- Upstream feeds downstream, consistently.
+- Store evidence for every edge; never guess relationships.
+- Treat orphan status as a finding; retirement needs human review.
