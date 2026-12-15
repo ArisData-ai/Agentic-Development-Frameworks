@@ -18,6 +18,28 @@ The client's ACCOUNTADMIN creates a user for our team member. Everything else is
 ## Instructions
 
 1. Use three placeholders throughout: `<AGENT_DB>`, `<AGENT_SCHEMA>` (holds the agent objects), and `<AGENT_WH>`. Ask the user for their values before generating anything.
+### Schema and object names in this account
+
+Wherever any skill names a schema, table or view, use the names below, and fully qualify every
+object (for example DB_AGENTIC_FW.SCH_CONTROL.TBL_AGENT_RUNS).
+
+| Name in the skills | Name in this account |
+| --- | --- |
+| `CONTROL` | `SCH_CONTROL` |
+| `DECISIONS` | `SCH_DECISIONS` |
+| `APP` | `SCH_APP` |
+| `<AGENT_SCHEMA>` | `SCH_AGENTIC_FW` |
+| `REQUIREMENTS` | `SCH_REQUIREMENTS` |
+| `DISCOVERY` | `SCH_DISCOVERY` |
+| `ASSESSMENT` | `SCH_ASSESSMENT` |
+| Every table, e.g. `AGENT_RUNS`, `APPROVALS`, `BUSINESS_OBJECTIVE` | `TBL_` + name, e.g. `TBL_AGENT_RUNS`, `TBL_APPROVALS`, `TBL_BUSINESS_OBJECTIVE` |
+| Every view, e.g. `V_REVIEW_QUEUE`, `V_CONFIRMED_SCOPE` | `VW_` + name without `V_`, e.g. `VW_REVIEW_QUEUE`, `VW_CONFIRMED_SCOPE` |
+
+Unchanged: column names, streams (`AGENT_RUN_REQUEST_STREAM`), tasks (`TSK_`), procedures (`SP_`, `TOOL_`),
+agent names, tool names and review screen keys.
+
+This applies to DDL, grants, procedure bodies, tool identifiers in tool_resources, registry rows
+(AGENT_FQN, GATE_PROCEDURE) and Streamlit queries.
 2. As ACCOUNTADMIN, create the roles and hierarchy:
 
     | Role | Purpose | Granted to |
